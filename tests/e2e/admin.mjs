@@ -277,6 +277,31 @@ ok(psql("select count(*) from public.orders where number = 'KOVA-PSY-000001'") =
 ok(psql("select count(*) from storage.objects where bucket_id = 'payment-proofs'") === '0', 'borrar: también se borra el comprobante');
 ok(psql("select count(*) from public.audit_logs where action = 'delete' and entity = 'orders'") === '2', 'borrar: queda registro en auditoría');
 
+// Eliminar una preventa cerrada: sus productos vuelven a venta normal, sin perder pedidos.
+await tab(page, 'preventas', 'Preventas');
+await waitView(page, '.adm-camp');
+await page.waitForTimeout(800);
+ok(await page.locator('[data-view] [data-del][data-name="PSYCHE_01"]').count() === 0, 'eliminar preventa: no aparece mientras está abierta');
+await page.click('[data-view] [data-status="closed"][data-name="PSYCHE_01"]');
+await dialogFill(page);
+await page.waitForSelector('[data-view] [data-del][data-name="PSYCHE_01"]', { timeout: 10000 });
+const psyOrders = psql("select count(*) from public.orders o join public.preorder_campaigns c on c.id = o.campaign_id where c.slug = 'psyche-01'");
+await page.click('[data-view] [data-del][data-name="PSYCHE_01"]');
+await page.waitForSelector('#dialog[open]');
+const delTxt = await page.textContent('#dialog');
+ok(/venta normal/.test(delTxt) && (psyOrders === '0' || /se conserva archivada/.test(delTxt)), 'eliminar preventa: el diálogo explica qué pasa con productos y pedidos');
+await page.screenshot({ path: `${SHOTS}/19-admin-eliminar-preventa.png` });
+await page.fill('#dialog [name="confirm"]', 'si');
+await page.click('#dialog [value="ok"]');
+ok(/Escribe ELIMINAR/.test(await page.textContent('#dialog [data-dmsg]')), 'eliminar preventa: sin escribir ELIMINAR no elimina');
+await page.fill('#dialog [name="confirm"]', 'eliminar');
+await page.click('#dialog [value="ok"]');
+await page.waitForFunction(() => /Preventa eliminada/.test(document.body.textContent), null, { timeout: 10000 });
+ok(psql("select count(*) from public.products where id in ('anima-aetherna', 'per-aspera-ad-astra') and sale_mode = 'normal'") === '2', 'eliminar preventa: productos en venta normal');
+ok(psql("select count(*) from public.orders o join public.preorder_campaigns c on c.id = o.campaign_id where c.slug = 'psyche-01'") === psyOrders, 'eliminar preventa: los pedidos se conservan');
+await page.waitForTimeout(800);
+ok(await page.locator('[data-view] [data-name="PSYCHE_01"]').count() === 0, 'eliminar preventa: desaparece de la lista');
+
 ok(page.errors.length === 0, `sin errores JS (owner) ${page.errors.join(' | ')}`);
 ok(m.errors.length === 0, `sin errores JS (móvil) ${m.errors.join(' | ')}`);
 ok(p2.errors.length === 0, `sin errores JS (producción) ${p2.errors.join(' | ')}`);
