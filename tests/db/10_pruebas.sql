@@ -411,4 +411,58 @@ select t.ok((select stock_on_hand = 10 and stock_reserved = 0 from public.produc
 select t.ok((select count(*) from public.promo_redemptions r join public.promo_codes pc on pc.id = r.promo_id where pc.code_norm = 'BORRA5') = 0, 'borrar: el uso del código deja de contar');
 select t.ok((select count(*) from public.inventory_movements where order_id is null and note like '%' || current_setting('t.del2') || ' eliminado') >= 2, 'borrar: movimientos de inventario se conservan sin enlace');
 select t.ok((select count(*) from public.audit_logs where action = 'delete' and entity = 'orders' and details #>> '{order,number}' in (current_setting('t.del1'), current_setting('t.del2'))) = 2, 'borrar: copia del pedido en auditoría');
+
+-- ============ Eliminar preventas cerradas (migración 10) ============
+reset role;
+select set_config('t.psy', (select id::text from public.preorder_campaigns where slug = 'psyche-01'), false);
+select set_config('t.psyorders', (select count(*)::text from public.orders where campaign_id = current_setting('t.psy')::uuid), false);
+select t.ok(current_setting('t.psyorders')::int > 0, 'eliminar: PSYCHE_01 tiene pedidos');
+set role authenticated; select t.as_user('00000000-0000-0000-0000-0000000000a1');
+select t.fails($$select public.admin_campaign_delete(current_setting('t.psy')::uuid, 'ELIMINAR')$$, 'cerrada', 'eliminar: no se elimina una preventa abierta');
+select public.admin_campaign_status(current_setting('t.psy')::uuid, 'closed');
+select t.fails($$select public.admin_campaign_delete(current_setting('t.psy')::uuid, 'si')$$, 'ELIMINAR', 'eliminar: exige escribir ELIMINAR');
+select t.as_user('00000000-0000-0000-0000-0000000000b2');
+select t.fails($$select public.admin_campaign_delete(current_setting('t.psy')::uuid, 'ELIMINAR')$$, 'permiso', 'eliminar: rol producción no puede');
+reset role; select t.as_anon();
+select t.fails($$select public.admin_campaign_delete(current_setting('t.psy')::uuid, 'ELIMINAR')$$, 'permission denied', 'eliminar: anon no puede');
+reset role;
+-- Otra campaña activa comparte un producto: ese producto no debe salir de preventa.
+insert into public.products (id, name, category, price, sizes, colors, sale_mode) values ('tee-compartida', 'Tee Compartida', 'shirts', 90000, '["M"]', '[]', 'preorder');
+insert into public.preorder_campaigns (slug, name, status, opens_at, closes_at, est_dispatch_date, hold_minutes, order_prefix)
+values ('otra-activa', 'Otra activa', 'active', now() - interval '1 day', now() + interval '5 days', current_date + 30, 60, 'OTR');
+insert into public.preorder_products (campaign_id, product_id) select id, 'tee-compartida' from public.preorder_campaigns where slug = 'otra-activa';
+insert into public.preorder_products (campaign_id, product_id) values (current_setting('t.psy')::uuid, 'tee-compartida');
+set role authenticated; select t.as_user('00000000-0000-0000-0000-0000000000a1');
+select set_config('t.psyres', public.admin_campaign_delete(current_setting('t.psy')::uuid, 'eliminar')::text, false);
+reset role;
+select t.ok((current_setting('t.psyres')::jsonb ->> 'kept_archived')::boolean and not (current_setting('t.psyres')::jsonb ->> 'deleted')::boolean, 'eliminar: con pedidos se conserva archivada');
+select t.ok((select status = 'archived' from public.preorder_campaigns where id = current_setting('t.psy')::uuid), 'eliminar: queda archivada');
+select t.ok((select count(*) from public.orders where campaign_id = current_setting('t.psy')::uuid) = current_setting('t.psyorders')::int, 'eliminar: los pedidos siguen ligados a la campaña');
+select t.ok((select count(*) from public.preorder_products where campaign_id = current_setting('t.psy')::uuid) = 0, 'eliminar: la campaña queda sin productos');
+select t.ok((select bool_and(sale_mode = 'normal') from public.products where id in ('anima-aetherna', 'per-aspera-ad-astra')), 'eliminar: los productos vuelven a venta normal');
+select t.ok((select sale_mode = 'preorder' from public.products where id = 'tee-compartida'), 'eliminar: un producto de otra preventa activa sigue en preventa');
+select t.ok((select count(*) from public.audit_logs where action = 'delete' and entity = 'preorder_campaigns' and entity_id = current_setting('t.psy')) = 1, 'eliminar: copia en auditoría');
+-- Los productos liberados se pueden comprar normal.
+select t.as_anon();
+select t.ok((public.create_order(t.order_payload(t.cart('anima-aetherna', 'M', 'Arena'), 'elim-normal-000001', '', 'full', 'elim@test.co')) ->> 'number') is not null, 'eliminar: producto liberado se compra como venta normal');
+reset role;
+select t.ok((select kind = 'normal' and campaign_id is null from public.orders where idempotency_key = 'elim-normal-000001'), 'eliminar: el pedido nuevo es venta normal');
+-- Campaña cerrada sin pedidos: se borra del todo; un código exclusivo queda inactivo.
+insert into public.products (id, name, category, price, sizes, colors, sale_mode) values ('tee-pre', 'Tee Pre', 'shirts', 70000, '["M"]', '[]', 'preorder');
+insert into public.preorder_campaigns (slug, name, status, order_prefix) values ('sin-pedidos', 'Sin pedidos', 'closed', 'SIN');
+insert into public.preorder_products (campaign_id, product_id) select id, 'tee-pre' from public.preorder_campaigns where slug = 'sin-pedidos';
+insert into public.preorder_variant_limits (campaign_id, product_id, size, color, max_units) select id, 'tee-pre', 'M', '', 5 from public.preorder_campaigns where slug = 'sin-pedidos';
+insert into public.promo_codes (code, discount_type, percent, status, campaign_ids) select 'SOLOSIN', 'percent', 10, 'active', array[id] from public.preorder_campaigns where slug = 'sin-pedidos';
+insert into public.promo_codes (code, discount_type, percent, status, campaign_ids) select 'DOSCAMP', 'percent', 10, 'active', array[id, current_setting('t.psy')::uuid] from public.preorder_campaigns where slug = 'sin-pedidos';
+select set_config('t.sin', (select id::text from public.preorder_campaigns where slug = 'sin-pedidos'), false);
+set role authenticated; select t.as_user('00000000-0000-0000-0000-0000000000a1');
+select set_config('t.sinres', public.admin_campaign_delete(current_setting('t.sin')::uuid, 'ELIMINAR')::text, false);
+reset role;
+select t.ok((current_setting('t.sinres')::jsonb ->> 'deleted')::boolean, 'eliminar: sin pedidos se borra');
+select t.ok((select count(*) from public.preorder_campaigns where id = current_setting('t.sin')::uuid) = 0
+  and (select count(*) from public.preorder_variant_limits where campaign_id = current_setting('t.sin')::uuid) = 0, 'eliminar: sin campaña ni límites huérfanos');
+select t.ok((select sale_mode = 'normal' from public.products where id = 'tee-pre'), 'eliminar: su producto vuelve a venta normal');
+select t.ok((select status = 'inactive' from public.promo_codes where code_norm = 'SOLOSIN'), 'eliminar: código exclusivo de la preventa queda inactivo');
+select t.ok((select status = 'active' and campaign_ids = array[current_setting('t.psy')::uuid] from public.promo_codes where code_norm = 'DOSCAMP'), 'eliminar: código de varias preventas sigue activo sin la borrada');
+select t.ok(current_setting('t.sinres')::jsonb -> 'promos_deactivated' ? 'SOLOSIN', 'eliminar: informa el código desactivado');
 select 'TODAS LAS PRUEBAS PASARON' as resultado;

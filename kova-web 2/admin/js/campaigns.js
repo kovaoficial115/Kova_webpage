@@ -6,7 +6,7 @@
 import { db } from './api.js';
 import {
   rpc, run, errText, esc, toast, money, dt, dateOnly, loading, errorBox, head, setBusy, intOrNull,
-  toLocalInput, fromLocalInput,
+  toLocalInput, fromLocalInput, formDialog, fld,
 } from './ops.js';
 
 const STATUS = { draft: 'Borrador', active: 'Activa', paused: 'Pausada', closed: 'Cerrada', archived: 'Archivada' };
@@ -74,6 +74,7 @@ export async function renderCampaigns(view) {
     </div>`;
     view.querySelector('[data-arch]').addEventListener('click', () => { view.dataset.archived = showArchived ? '0' : '1'; renderCampaigns(view); });
     bindStatus(view, () => renderCampaigns(view));
+    bindDelete(view, () => renderCampaigns(view));
     view.querySelectorAll('[data-dup]').forEach((b) => b.addEventListener('click', async () => {
       const done = setBusy(b, 'Duplicando…');
       try { const id = await rpc('admin_campaign_duplicate', { p_id: b.dataset.dup }); toast('Campaña duplicada como borrador (sin fechas).'); location.hash = `#/preventa/${id}`; } catch (err) { done(); toast(errText(err)); }
@@ -81,15 +82,54 @@ export async function renderCampaigns(view) {
   } catch (err) { errorBox(view, err, () => renderCampaigns(view)); }
 }
 
+/** Una preventa se puede eliminar cuando ya terminó: cerrada, archivada o con la fecha de cierre vencida. */
+const canDelete = (c) => (c.status === 'closed' || (c.status === 'archived' && !/eliminada/.test(c.closed_reason || ''))
+  || (['active', 'paused'].includes(c.status) && c.closes_at && Date.parse(c.closes_at) <= Date.now()));
+
 function statusButtons(c) {
   const b = (s, label, cls = 'btn--line') => `<button class="btn ${cls} btn--sm" type="button" data-status="${s}" data-id="${c.id}" data-name="${esc(c.name)}">${label}</button>`;
+  const del = canDelete(c) ? `<button class="btn adm-danger-text btn--line btn--sm" type="button" data-del="${c.id}" data-name="${esc(c.name)}">Eliminar</button>` : '';
   switch (c.status) {
     case 'draft': return b('active', 'Activar', 'btn--primary');
-    case 'active': return b('paused', 'Pausar') + b('closed', 'Cerrar');
-    case 'paused': return b('active', 'Reanudar', 'btn--primary') + b('closed', 'Cerrar');
-    case 'closed': return b('archived', 'Archivar') + b('active', 'Reabrir');
-    default: return b('draft', 'Restaurar como borrador');
+    case 'active': return b('paused', 'Pausar') + b('closed', 'Cerrar') + del;
+    case 'paused': return b('active', 'Reanudar', 'btn--primary') + b('closed', 'Cerrar') + del;
+    case 'closed': return b('archived', 'Archivar') + b('active', 'Reabrir') + del;
+    default: return b('draft', 'Restaurar como borrador') + del;
   }
+}
+
+/**
+ * Elimina una preventa terminada tras confirmar escribiendo ELIMINAR. Sus productos vuelven a venta normal.
+ * Los pedidos no se tocan: si tiene pedidos, el servidor la conserva archivada (sin productos) para no perder su historial.
+ */
+function bindDelete(view, after) {
+  view.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+    const id = b.dataset.del;
+    let orders = 0;
+    try {
+      const { count } = await run(db().from('orders').select('id', { count: 'exact', head: true }).eq('campaign_id', id));
+      orders = count ?? 0;
+    } catch (err) { toast(errText(err)); return; }
+    const v = await formDialog({
+      title: `Eliminar «${b.dataset.name}»`, danger: true, confirm: 'Eliminar preventa',
+      body: `<p>Los productos de esta preventa vuelven a <b>venta normal</b> y los clientes podrán comprarlos de inmediato
+        (salvo que estén en otra preventa activa). Revisa su inventario en Inventario.</p>
+        ${orders ? `<div class="adm-alert"><b>Tiene ${orders} pedido(s).</b> No se borran: la campaña se conserva archivada, sin productos,
+          para que esos pedidos sigan mostrando su preventa en Pedidos, Producción y Resultados.</div>`
+        : '<p>No tiene pedidos, así que se borra por completo. <b>No se puede deshacer.</b></p>'}
+        ${fld('confirm', 'Escribe ELIMINAR para confirmar', { req: true, attrs: 'autocomplete="off"' })}`,
+      validate: (x) => (x.confirm.trim().toUpperCase() !== 'ELIMINAR' ? 'Escribe ELIMINAR para confirmar.' : ''),
+    });
+    if (!v) return;
+    const done = setBusy(b, 'Eliminando…');
+    try {
+      const r = await rpc('admin_campaign_delete', { p_id: id, p_confirm: v.confirm });
+      const freed = r.released?.length ? ` Vuelven a venta normal: ${r.released.join(', ')}.` : '';
+      const promos = r.promos_deactivated?.length ? ` Código(s) desactivado(s): ${r.promos_deactivated.join(', ')}.` : '';
+      toast(`${r.deleted ? 'Preventa eliminada.' : `Preventa eliminada; se conserva archivada por sus ${r.orders} pedido(s).`}${freed}${promos}`);
+      after();
+    } catch (err) { done(); toast(errText(err)); }
+  }));
 }
 function bindStatus(view, reload) {
   const { confirmDialog } = window.kovaAdmin;
@@ -237,6 +277,7 @@ function drawEditor(view, c, products, links, limits, used, isNew) {
     const item = cb.closest('[data-pp]'); item.classList.toggle('is-on', cb.checked); item.querySelector('.adm-pp__more').hidden = !cb.checked;
   }));
   bindStatus(view, () => renderCampaign(view, c.id));
+  bindDelete(view, () => { location.hash = '#/preventas'; });
   const depField = form.querySelector('[data-field="deposit_pct"]');
   const syncPay = () => { depField.hidden = form.querySelector('[name="pay_mode"]:checked')?.value === 'full'; };
   form.querySelectorAll('[name="pay_mode"]').forEach((r) => r.addEventListener('change', syncPay));
